@@ -35,30 +35,41 @@ def base_distance(city1, city2):
 base_distances = {(i, j): base_distance(i, j) for i in cities for j in cities if i != j}
 
 # Define scenarios representing different traffic conditions
-# Each scenario has different distance multipliers
+# Each scenario has congestion around specific nodes
 scenarios = {
-    'good_traffic': {
-        'probability': 0.3,
-        'multiplier': 0.8,  # 20% faster
-        'description': 'Light traffic'
+    'congestion_at_2': {
+        'probability': 0.35,
+        'congested_nodes': [2],  # Heavy traffic around city 2
+        'multiplier': 2.5,  # 2.5x slower for routes involving city 2
+        'description': 'Congestion at city 2'
     },
     'normal_traffic': {
-        'probability': 0.5,
+        'probability': 0.30,
+        'congested_nodes': [],  # No congestion
         'multiplier': 1.0,  # Normal
         'description': 'Normal traffic'
     },
-    'heavy_traffic': {
-        'probability': 0.2,
-        'multiplier': 1.5,  # 50% slower
-        'description': 'Heavy traffic'
+    'congestion_at_4': {
+        'probability': 0.35,
+        'congested_nodes': [4],  # Heavy traffic around city 4
+        'multiplier': 2.5,  # 2.5x slower for routes involving city 4
+        'description': 'Congestion at city 4'
     }
 }
 
 # Calculate scenario-specific distances
 scenario_distances = {}
 for s in scenarios:
+    scenario_distances[s] = {}
+    congested = scenarios[s]['congested_nodes']
     mult = scenarios[s]['multiplier']
-    scenario_distances[s] = {(i, j): base_distances[i, j] * mult for (i, j) in base_distances}
+
+    for (i, j) in base_distances:
+        # Apply multiplier if either endpoint is in congested nodes
+        if i in congested or j in congested:
+            scenario_distances[s][i, j] = base_distances[i, j] * mult
+        else:
+            scenario_distances[s][i, j] = base_distances[i, j]
 
 print("="*60)
 print("STOCHASTIC TSP - Two-Stage Formulation")
@@ -67,8 +78,13 @@ print(f"\nNumber of cities: {n}")
 print(f"Number of scenarios: {len(scenarios)}\n")
 
 for s, data in scenarios.items():
-    print(f"  Scenario '{s}': prob={data['probability']:.1f}, "
-          f"multiplier={data['multiplier']:.1f}x ({data['description']})")
+    if data['congested_nodes']:
+        print(f"  Scenario '{s}': prob={data['probability']:.2f}, "
+              f"congested nodes={data['congested_nodes']}, "
+              f"multiplier={data['multiplier']:.1f}x ({data['description']})")
+    else:
+        print(f"  Scenario '{s}': prob={data['probability']:.2f}, "
+              f"no congestion ({data['description']})")
 
 # Create the two-stage stochastic model
 model = pulp.LpProblem("Stochastic_TSP", pulp.LpMinimize)
@@ -182,10 +198,71 @@ print(f"Expected tour length (stochastic): {expected_value:.2f}")
 print(f"Value of Stochastic Solution (VSS): {abs(expected_base_dist - expected_value):.2f}")
 
 print("\n" + "="*60)
+print("WAIT-AND-SEE ANALYSIS")
+print("Solving each scenario independently (if we knew the future)")
+print("="*60)
+
+# Solve each scenario independently to see what tour would be optimal
+wait_and_see_tours = {}
+wait_and_see_costs = {}
+
+for s in scenarios:
+    # Create a new model for this scenario
+    scenario_model = pulp.LpProblem(f"TSP_Scenario_{s}", pulp.LpMinimize)
+
+    # Decision variables for this scenario
+    x_s = pulp.LpVariable.dicts(f"x_{s}", base_distances.keys(), cat='Binary')
+    u_s = pulp.LpVariable.dicts(f"u_{s}", range(n), lowBound=0, upBound=n-1, cat='Integer')
+
+    # Objective: minimize distance for THIS scenario only
+    scenario_model += pulp.lpSum([scenario_distances[s][i, j] * x_s[i, j]
+                                   for (i, j) in base_distances])
+
+    # Same constraints as before
+    for i in cities:
+        scenario_model += pulp.lpSum([x_s[i, j] for j in cities if i != j]) == 1
+    for j in cities:
+        scenario_model += pulp.lpSum([x_s[i, j] for i in cities if i != j]) == 1
+
+    scenario_model += u_s[0] == 0
+    for i in cities:
+        for j in cities:
+            if i != j and i != 0 and j != 0:
+                scenario_model += u_s[j] >= u_s[i] + 1 - n * (1 - x_s[i, j])
+
+    # Solve
+    scenario_model.solve(pulp.PULP_CBC_CMD(msg=0))
+
+    # Extract tour
+    scenario_tour = []
+    current = 0
+    scenario_tour.append(current)
+    while len(scenario_tour) < n:
+        for j in cities:
+            if current != j and pulp.value(x_s[current, j]) == 1:
+                scenario_tour.append(j)
+                current = j
+                break
+
+    wait_and_see_tours[s] = scenario_tour
+    wait_and_see_costs[s] = pulp.value(scenario_model.objective)
+
+    print(f"\n{scenarios[s]['description']}:")
+    print(f"  Optimal tour if we knew this scenario: {' -> '.join(map(str, scenario_tour))} -> 0")
+    print(f"  Cost in this scenario: {wait_and_see_costs[s]:.2f}")
+
+# Calculate Wait-and-See expected value
+ws_expected = sum(scenarios[s]['probability'] * wait_and_see_costs[s] for s in scenarios)
+print(f"\nWait-and-See Expected Value: {ws_expected:.2f}")
+print(f"Here-and-Now Expected Value: {expected_value:.2f}")
+print(f"Expected Value of Perfect Information (EVPI): {expected_value - ws_expected:.2f}")
+
+print("\n" + "="*60)
 print("SUMMARY")
 print("="*60)
-print(f"The optimal tour remains the same across all scenarios,")
-print(f"but the actual travel time/distance varies:")
-print(f"  Best case (light traffic):  {sum(scenario_distances['good_traffic'][tour[i], tour[(i+1) % len(tour)] if i < len(tour)-1 else 0] for i in range(len(tour))):.2f}")
-print(f"  Expected case:              {expected_value:.2f}")
-print(f"  Worst case (heavy traffic): {sum(scenario_distances['heavy_traffic'][tour[i], tour[(i+1) % len(tour)] if i < len(tour)-1 else 0] for i in range(len(tour))):.2f}")
+print(f"Different scenarios prefer different tours!")
+print(f"The stochastic solution chooses a tour that hedges between scenarios.")
+print(f"\nStochastic solution tour: {' -> '.join(map(str, tour))} -> 0")
+print(f"Expected cost: {expected_value:.2f}")
+print(f"\nIf we had perfect information, we could save: {expected_value - ws_expected:.2f}")
+print(f"But since we don't know the future, the stochastic solution is optimal.")
